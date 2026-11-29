@@ -566,8 +566,9 @@ ERROR HY000: Incorrect cube value: '(nan)' for column 'c' at row 1
 INSERT INTO _tinf VALUES (1, '(1.7e308)'), (2, '(1e308)');
 SELECT cube_enlarge(c, 1.7e308, 1) FROM _tinf WHERE id = 1;
 ERROR HY000: VDF error in function 'cube_enlarge': cube: coordinate 1 of the result is not finite
-SELECT cube_enlarge(c, -1e308, 1) FROM _tinf WHERE id = 1;
-ERROR HY000: VDF error in function 'cube_enlarge': cube: coordinate 1 of the result is not finite
+SELECT cube_to_string(cube_enlarge(c, -1e308, 1)) FROM _tinf WHERE id = 1;
+cube_to_string(cube_enlarge(c, -1e308, 1))
+(1.7e+308)
 SELECT cube_to_string(cube_enlarge(c, 7e307, 1)) FROM _tinf WHERE id = 2;
 cube_to_string(cube_enlarge(c, 7e307, 1))
 (3e+307),(1.7e+308)

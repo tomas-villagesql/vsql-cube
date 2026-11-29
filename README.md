@@ -26,7 +26,8 @@ vsql_cube/
 
 ## Prerequisites
 
-- VillageSQL 0.0.8 or later (requires Protocol 5 SDK)
+- VillageSQL 0.0.8 or later (requires Protocol 5 SDK); the
+  [R-tree index](#r-tree-index-preview) needs a newer server
 - VillageSQL build directory (with completed build)
 - CMake 3.16 or higher
 - C++ compiler with C++17 support
@@ -303,6 +304,9 @@ preview extensions are allowed:
 cmake .. -DVillageSQL_BUILD_DIR=/path/to/villagesql/build -DVSQL_CUBE_RTREE=ON
 ```
 
+It needs a VillageSQL server newer than 0.0.9: it depends on
+villagesql-server#1645 and #1693, which are not in a release yet.
+
 ```sql
 SET PERSIST vsql_allow_preview_extensions = ON;
 INSTALL EXTENSION vsql_cube;
@@ -312,6 +316,11 @@ CREATE INDEX idx_c ON t (c) USING EXTENDED(vsql_cube.rtree);
 
 SELECT id FROM t ORDER BY cube_distance(c, '(1,2,3)') LIMIT 10;
 ```
+
+Create the index before the table has rows. The server cannot yet build an
+index over existing rows, so `CREATE INDEX` on a table that has rows, `ALTER
+TABLE ... ADD INDEX` and a table rebuild are not supported (see
+[L4](#l4-index-covers-nearest-neighbour-queries-only)).
 
 Each index serves one distance function, chosen by the profile named after the
 column (the default is `cube_rtree_l2`):
@@ -380,9 +389,9 @@ statement.
 
 ### L4: Index Covers Nearest-Neighbour Queries Only
 
-**Impact:** The [R-tree index](#r-tree-index-preview) serves `ORDER BY <distance>(c, q) LIMIT k`. Range and containment queries (`WHERE cube_contains(c, q)`, `cube_overlaps`, `cube_contained_by`) still read every row, and so does a nearest-neighbour query without the index or on a build without `-DVSQL_CUBE_RTREE=ON`.
+**Impact:** The [R-tree index](#r-tree-index-preview) serves `ORDER BY <distance>(c, q) LIMIT k`. Range and containment queries (`WHERE cube_contains(c, q)`, `cube_overlaps`, `cube_contained_by`) still read every row, and so does a nearest-neighbour query without the index or on a build without `-DVSQL_CUBE_RTREE=ON`. The index can only be created on an empty table: `CREATE INDEX` on a table that has rows, `ALTER TABLE ... ADD INDEX` and a table rebuild are not supported yet.
 
-**What VEF would need:** The optimizer to use index profile functions of kind RESTRICT in `WHERE` conditions. The index ABI already declares the kind; the server does not use it yet.
+**What VEF would need:** The optimizer to use index profile functions of kind RESTRICT in `WHERE` conditions. The index ABI already declares the kind; the server does not use it yet. For existing rows, the server to build a custom index without a mapping B-tree over a table's rows.
 
 ## Troubleshooting
 

@@ -1524,6 +1524,7 @@ void cube_enlarge_impl(CustomArg c_arg, RealArg r_arg, IntArg n_arg,
         if (new_lo > new_hi) {
           // Shrink beyond center: both set to midpoint
           double mid = (lo + hi) / 2.0;
+          if (!std::isfinite(mid)) mid = lo / 2.0 + hi / 2.0;
           result.ll[i] = mid;
           result.ur[i] = mid;
         } else {

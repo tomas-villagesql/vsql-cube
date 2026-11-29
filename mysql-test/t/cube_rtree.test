@@ -204,6 +204,63 @@ COMMIT;
 DROP TABLE tl;
 
 --echo #
+--echo # A plain read that fetches a second batch while another transaction
+--echo # deletes the last row of the first batch. The delete commits after the
+--echo # read's snapshot, so the row is still visible to it; it must be
+--echo # returned once.
+--echo #
+
+CREATE TABLE td (id INT PRIMARY KEY, c `cube`(2) NOT NULL);
+CREATE INDEX idx_c ON td (c) USING EXTENDED(vsql_cube.rtree);
+--disable_query_log
+--let $i = 1
+while ($i <= 80) {
+  --eval INSERT INTO td VALUES ($i, '($i,0)')
+  --inc $i
+}
+--enable_query_log
+
+# Filters out row 5, so a LIMIT 64 needs a row past the first batch (rows 1
+# to 64). Waits at row 60, inside that batch, until con_del has deleted row
+# 64, the batch's last row.
+delimiter |;
+CREATE FUNCTION td_filter(i INT) RETURNS INT NO SQL
+BEGIN
+  IF i = 60 THEN
+    DO GET_LOCK('td_pause', 60);
+    DO RELEASE_LOCK('td_pause');
+  END IF;
+  RETURN i <> 5;
+END|
+delimiter ;|
+
+--echo # The KNN scan serves the query
+--let $q = SELECT id, COUNT(*) AS n FROM (SELECT id FROM td WHERE td_filter(id) ORDER BY cube_distance(c, '(0,0)') LIMIT 64) s GROUP BY id HAVING n > 1 OR id > 63 ORDER BY id
+--replace_regex /\(cost=[0-9.e+-]+ rows=[0-9.e+-]+\)/(cost=COST rows=ROWS)/
+--eval EXPLAIN FORMAT=TREE $q
+
+--connect (con_del, localhost, root,,)
+SELECT GET_LOCK('td_pause', 0);
+
+--connection default
+--send_eval $q
+
+--connection con_del
+let $wait_condition =
+  SELECT COUNT(*) = 1 FROM information_schema.processlist
+  WHERE state = 'User lock';
+--source include/wait_condition.inc
+DELETE FROM td WHERE id = 64;
+SELECT RELEASE_LOCK('td_pause');
+
+--connection default
+--echo # Expected: 64 (1), 65 (1)
+--reap
+--disconnect con_del
+DROP FUNCTION td_filter;
+DROP TABLE td;
+
+--echo #
 --echo # MVCC: a snapshot keeps seeing the rows as they were
 --echo #
 

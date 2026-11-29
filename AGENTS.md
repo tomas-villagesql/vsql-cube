@@ -51,7 +51,8 @@ lives in `src/cube_rtree.{h,cc}` (see "R-tree index" below).
   and is marked `not_implemented.inc` (empty `.result`).
 - Reopening a table with the index from the data dictionary (always after a restart) asserts in a
   debug server without a fix to `Custom_index::load_storage` (it checked the root page while it was
-  still the placeholder 0 from `dd_fill_one_dict_index`). `cube_rtree_restart` needs that fix.
+  still the placeholder 0 from `dd_fill_one_dict_index`). `cube_rtree_restart` needs that fix
+  (villagesql-server#1693), and the scan needs #1645; neither is in a release yet.
 
 ## Build
 
@@ -170,9 +171,9 @@ limitation in practice.
 `parse_double` and `parse_coord_csv` both call `std::isfinite()` after `strtod`, and
 `gather_coords` checks it again for a coordinate that arrives as a number, so NaN and
 Inf are rejected on every path into a cube. The type encode
-path (`cube_encode → cube_parse → parse_double`) inherits this rejection. Direct REAL inputs
-to `cube_point` and `cube_box` are passed through from the server and are not checked — users
-who need to guard against NaN in those paths should validate at the application layer.
+path (`cube_encode → cube_parse → parse_double`) inherits this rejection. Every function
+returning a cube also checks its result (`set_cube_result_typed`), which covers REAL inputs to
+`cube_point` and `cube_box` and arithmetic that overflows, such as `cube_enlarge`.
 
 ### cube_compare ordering for invalid buffers
 
@@ -252,5 +253,5 @@ See README.md → Known Limitations for the full list. The main constraints:
 - **L1**: Per-row variable-length storage not supported — `cube(n)` always uses `8+2n*8` bytes regardless of actual ndim. Choose n to match your data. The remaining limitation is per-row compaction (e.g., 3-dim cube in cube(10) column still uses 168 bytes, not 56).
 - **L2**: No custom operator syntax (`&&`, `@>`, etc.) — named functions only
 - **L3**: No array input type — the constructors take the coordinates as separate arguments instead. A single argument may still be a comma-separated string, which is the only way to build a cube from coordinates held in a column.
-- **L4**: No GiST indexing
+- **L4**: The R-tree index serves nearest-neighbour queries only, and only when created on an empty table
 - **L5**: No `ALTER EXTENSION ... UPGRADE` — planned for a future VillageSQL release

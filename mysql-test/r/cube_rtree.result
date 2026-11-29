@@ -209,6 +209,49 @@ id
 COMMIT;
 DROP TABLE tl;
 #
+# A plain read that fetches a second batch while another transaction
+# deletes the last row of the first batch. The delete commits after the
+# read's snapshot, so the row is still visible to it; it must be
+# returned once.
+#
+CREATE TABLE td (id INT PRIMARY KEY, c `cube`(2) NOT NULL);
+CREATE INDEX idx_c ON td (c) USING EXTENDED(vsql_cube.rtree);
+CREATE FUNCTION td_filter(i INT) RETURNS INT NO SQL
+BEGIN
+IF i = 60 THEN
+DO GET_LOCK('td_pause', 60);
+DO RELEASE_LOCK('td_pause');
+END IF;
+RETURN i <> 5;
+END|
+# The KNN scan serves the query
+EXPLAIN FORMAT=TREE SELECT id, COUNT(*) AS n FROM (SELECT id FROM td WHERE td_filter(id) ORDER BY cube_distance(c, '(0,0)') LIMIT 64) s GROUP BY id HAVING n > 1 OR id > 63 ORDER BY id;
+EXPLAIN
+-> Sort: s.id
+    -> Filter: ((n > 1) or (s.id > 63))
+        -> Table scan on <temporary>
+            -> Aggregate using temporary table
+                -> Table scan on s  (cost=COST rows=ROWS)
+                    -> Materialize  (cost=COST rows=ROWS)
+                        -> Limit: 64 row(s)  (cost=COST rows=ROWS)
+                            -> Filter: (0 <> td_filter(td.id))  (cost=COST rows=ROWS)
+                                -> Index KNN scan on td using idx_c (c <-> '(0, 0)'), limit 64  (cost=COST rows=ROWS)
+
+SELECT GET_LOCK('td_pause', 0);
+GET_LOCK('td_pause', 0)
+1
+SELECT id, COUNT(*) AS n FROM (SELECT id FROM td WHERE td_filter(id) ORDER BY cube_distance(c, '(0,0)') LIMIT 64) s GROUP BY id HAVING n > 1 OR id > 63 ORDER BY id;
+DELETE FROM td WHERE id = 64;
+SELECT RELEASE_LOCK('td_pause');
+RELEASE_LOCK('td_pause')
+1
+# Expected: 64 (1), 65 (1)
+id	n
+64	1
+65	1
+DROP FUNCTION td_filter;
+DROP TABLE td;
+#
 # MVCC: a snapshot keeps seeing the rows as they were
 #
 START TRANSACTION WITH CONSISTENT SNAPSHOT;

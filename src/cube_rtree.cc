@@ -864,16 +864,22 @@ struct Hit {
   Bytes entry;
 };
 
-// Total order of scan results: by distance, then by entry bytes (primary key
-// first), so a refill can resume strictly after the last result returned.
+// Order of scan results: by distance, then by primary key, inserting
+// transaction and key, so a refill can resume strictly after the last result
+// returned. The deleting transaction is not compared: mark_delete() writes it
+// in place, and an entry delete-marked after it was returned must still
+// compare equal to the copy kept in Cursor::last.
 int compare_hits(const Geometry &geo, const Hit &a, const Hit &b) {
   if (a.dist < b.dist) return -1;
   if (a.dist > b.dist) return 1;
   const size_t pk = kLeafKey + size_t{geo.key_len};
-  const int c = memcmp(a.entry.data() + pk, b.entry.data() + pk,
-                       geo.leaf_slot - pk);
+  int c = memcmp(a.entry.data() + pk, b.entry.data() + pk, geo.leaf_slot - pk);
   if (c != 0) return c;
-  return memcmp(a.entry.data(), b.entry.data(), pk);
+  c = memcmp(a.entry.data() + kLeafInsTrx, b.entry.data() + kLeafInsTrx,
+             kLeafDelTrx - kLeafInsTrx);
+  if (c != 0) return c;
+  return memcmp(a.entry.data() + kLeafKeyLen, b.entry.data() + kLeafKeyLen,
+                pk - kLeafKeyLen);
 }
 
 struct Cursor {
@@ -953,9 +959,7 @@ bool refill(Cursor &c, char *err, uint32_t err_len) {
     queue.pop_back();
 
     if (item.leaf) {
-      Hit &hit = pool[item.hit];
-      if (c.has_last && compare_hits(geo, hit, c.last) <= 0) continue;
-      c.hits.push_back(std::move(hit));
+      c.hits.push_back(std::move(pool[item.hit]));
       continue;
     }
 
@@ -970,8 +974,11 @@ bool refill(Cursor &c, char *err, uint32_t err_len) {
         if (!leaf_entry_box(geo, s, b))
           return fail(err, err_len, "invalid cube value on page %u", node.ref);
         next.dist = distance(c.query, b, c.fn);
+        Hit hit{next.dist, Bytes(s, s + node.slot_size)};
+        // Returned by an earlier batch.
+        if (c.has_last && compare_hits(geo, hit, c.last) <= 0) continue;
         next.hit = pool.size();
-        pool.push_back(Hit{next.dist, Bytes(s, s + node.slot_size)});
+        pool.push_back(std::move(hit));
       } else {
         next.dist = distance(c.query, node_entry_box(geo, s), c.fn);
         next.page = node_entry_child(s);
