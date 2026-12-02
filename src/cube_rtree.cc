@@ -236,33 +236,54 @@ bool decode_cube(const unsigned char *data, uint32_t len, uint32_t dims,
   return true;
 }
 
-// Distance between the query box q and box e under the metric of profile
-// function fn. Dimensions missing from either box are [0, 0], so for a leaf
-// entry the result equals the value of the SQL distance function, and for an
-// internal entry it is a lower bound of every entry below it.
-double distance(const Box &q, const Box &e, uint32_t fn) {
-  const uint32_t n = std::max(q.dims(), e.dims());
+// Gap between intervals [q_lo, q_hi] and [e_lo, e_hi] along one dimension;
+// 0 if they overlap.
+double gap(double q_lo, double q_hi, double e_lo, double e_hi) {
+  const double g = std::max(e_lo - q_hi, q_lo - e_hi);
+  return g > 0.0 ? g : 0.0;
+}
+
+// The metrics of the profile functions, as the combination of the gaps along
+// each dimension. A scan orders entries by the combined value, which for L2 is
+// the squared distance: it orders entries as the distance does.
+struct MetricL2 {
+  static double add(double acc, double g) { return acc + g * g; }
+};
+struct MetricL1 {
+  static double add(double acc, double g) { return acc + g; }
+};
+struct MetricLinf {
+  static double add(double acc, double g) { return g > acc ? g : acc; }
+};
+
+// The query of a scan, padded to the index's dimensions. Dimensions missing
+// from a cube are [0, 0]. rest[i] combines the gaps between the query and
+// [0, 0] in dimension i and up, including the query's dimensions past the
+// index's: the part of the distance to a cube of i dimensions that does not
+// depend on the cube.
+struct Query {
+  std::vector<double> lo;
+  std::vector<double> hi;
+  std::vector<double> rest;
+};
+
+template <typename M>
+void make_query(const Box &q, uint32_t dims, Query &out) {
+  out.lo.assign(dims, 0.0);
+  out.hi.assign(dims, 0.0);
+  out.rest.assign(size_t{dims} + 1, 0.0);
   double acc = 0.0;
-  for (uint32_t i = 0; i < n; i++) {
-    const double q_lo = i < q.dims() ? q.lo[i] : 0.0;
-    const double q_hi = i < q.dims() ? q.hi[i] : 0.0;
-    const double e_lo = i < e.dims() ? e.lo[i] : 0.0;
-    const double e_hi = i < e.dims() ? e.hi[i] : 0.0;
-    double gap = std::max(e_lo - q_hi, q_lo - e_hi);
-    if (!(gap > 0.0)) gap = 0.0;
-    switch (fn) {
-      case kFnL1:
-        acc += gap;
-        break;
-      case kFnLinf:
-        if (gap > acc) acc = gap;
-        break;
-      default:
-        acc += gap * gap;
-        break;
+  for (uint32_t i = q.dims(); i-- > dims;)
+    acc = M::add(acc, gap(q.lo[i], q.hi[i], 0.0, 0.0));
+  out.rest[dims] = acc;
+  for (uint32_t i = dims; i-- > 0;) {
+    if (i < q.dims()) {
+      out.lo[i] = q.lo[i];
+      out.hi[i] = q.hi[i];
     }
+    acc = M::add(acc, gap(out.lo[i], out.hi[i], 0.0, 0.0));
+    out.rest[i] = acc;
   }
-  return fn == kFnL2 ? std::sqrt(acc) : acc;
 }
 
 bool compute_geometry(const Index &index, Space::Ref space, Geometry &geo,
@@ -325,21 +346,47 @@ struct Node {
   }
 };
 
+// A tree node read in place on its latched page.
+struct NodeView {
+  Page::Ref ref = Page::INVALID_REF;
+  uint8_t level = 0;
+  uint32_t count = 0;
+  uint32_t slot_size = 0;
+  const unsigned char *first = nullptr;
+
+  bool is_leaf() const { return level == 0; }
+  const unsigned char *slot(uint32_t i) const {
+    return first + size_t{i} * slot_size;
+  }
+};
+
+bool view_node(const Page &page, const Geometry &geo, NodeView &view,
+               char *err, uint32_t err_len) {
+  const unsigned char *d = page.get_data() + Page::HEADER_SIZE;
+  view.ref = page.get_ref();
+  if (d[0] != kNodeMagic)
+    return fail(err, err_len, "page %u is not an rtree node", view.ref);
+  view.level = d[1];
+  view.count = get_u16(d + 2);
+  view.slot_size = view.is_leaf() ? geo.leaf_slot : geo.node_slot;
+  const uint32_t cap = view.is_leaf() ? geo.leaf_cap : geo.node_cap;
+  if (view.count > cap)
+    return fail(err, err_len, "page %u holds %u entries, more than %u",
+                view.ref, view.count, cap);
+  view.first = d + kNodeHeaderLen;
+  return false;
+}
+
 bool parse_node(const Page &page, const Geometry &geo, Node &node, char *err,
                 uint32_t err_len) {
-  const unsigned char *d = page.get_data() + Page::HEADER_SIZE;
-  node.ref = page.get_ref();
-  if (d[0] != kNodeMagic)
-    return fail(err, err_len, "page %u is not an rtree node", node.ref);
-  node.level = d[1];
-  node.count = get_u16(d + 2);
-  node.slot_size = node.is_leaf() ? geo.leaf_slot : geo.node_slot;
-  const uint32_t cap = node.is_leaf() ? geo.leaf_cap : geo.node_cap;
-  if (node.count > cap)
-    return fail(err, err_len, "page %u holds %u entries, more than %u",
-                node.ref, node.count, cap);
-  const unsigned char *first = d + kNodeHeaderLen;
-  node.slots.assign(first, first + size_t{node.count} * node.slot_size);
+  NodeView view;
+  if (view_node(page, geo, view, err, err_len)) return true;
+  node.ref = view.ref;
+  node.level = view.level;
+  node.count = view.count;
+  node.slot_size = view.slot_size;
+  node.slots.assign(view.first,
+                    view.first + size_t{view.count} * view.slot_size);
   return false;
 }
 
@@ -858,7 +905,8 @@ Index::StorageRef encode_storage_ref(Space::Ref space, Page::Ref meta) {
          static_cast<Index::StorageRef>(meta);
 }
 
-// One scan result: a copy of the leaf entry and its distance to the query.
+// One scan result: a copy of the leaf entry and its distance to the query (as
+// the scan orders it: squared for L2).
 struct Hit {
   double dist = 0.0;
   Bytes entry;
@@ -869,17 +917,53 @@ struct Hit {
 // returned. The deleting transaction is not compared: mark_delete() writes it
 // in place, and an entry delete-marked after it was returned must still
 // compare equal to the copy kept in Cursor::last.
-int compare_hits(const Geometry &geo, const Hit &a, const Hit &b) {
-  if (a.dist < b.dist) return -1;
-  if (a.dist > b.dist) return 1;
+int compare_hits(const Geometry &geo, double a_dist, const unsigned char *a,
+                 double b_dist, const unsigned char *b) {
+  if (a_dist < b_dist) return -1;
+  if (a_dist > b_dist) return 1;
   const size_t pk = kLeafKey + size_t{geo.key_len};
-  int c = memcmp(a.entry.data() + pk, b.entry.data() + pk, geo.leaf_slot - pk);
+  int c = memcmp(a + pk, b + pk, geo.leaf_slot - pk);
   if (c != 0) return c;
-  c = memcmp(a.entry.data() + kLeafInsTrx, b.entry.data() + kLeafInsTrx,
-             kLeafDelTrx - kLeafInsTrx);
+  c = memcmp(a + kLeafInsTrx, b + kLeafInsTrx, kLeafDelTrx - kLeafInsTrx);
   if (c != 0) return c;
-  return memcmp(a.entry.data() + kLeafKeyLen, b.entry.data() + kLeafKeyLen,
-                pk - kLeafKeyLen);
+  return memcmp(a + kLeafKeyLen, b + kLeafKeyLen, pk - kLeafKeyLen);
+}
+
+// Distance from the query to the cube of a leaf entry, or false if the entry
+// does not hold a valid cube.
+template <typename M>
+bool leaf_distance(const Geometry &geo, const Query &q,
+                   const unsigned char *slot, double *dist) {
+  const unsigned char *data = slot + kLeafKey;
+  const int slots = cube_slots(get_u16(slot + kLeafKeyLen));
+  if (slots < 0) return false;
+  const uint32_t ndim = std::min<uint32_t>(
+      {get_u16(data), static_cast<uint32_t>(slots), geo.dims});
+  const unsigned char *ll = data + kCubeHeaderLen;
+  const unsigned char *ur =
+      (data[2] & kCubeFlagIsPoint) != 0 ? ll : ll + 8 * size_t(slots);
+  double acc = q.rest[ndim];
+  for (uint32_t i = 0; i < ndim; i++) {
+    const double a = get_cube_coord(ll + 8 * i);
+    const double b = get_cube_coord(ur + 8 * i);
+    acc = M::add(acc, gap(q.lo[i], q.hi[i], std::min(a, b), std::max(a, b)));
+  }
+  *dist = acc;
+  return true;
+}
+
+// Distance from the query to the box of an internal entry: a lower bound of
+// the distance to every entry below it.
+template <typename M>
+double node_distance(const Geometry &geo, const Query &q,
+                     const unsigned char *slot) {
+  const unsigned char *lo = slot + kNodeBox;
+  const unsigned char *hi = lo + 8 * size_t{geo.dims};
+  double acc = q.rest[geo.dims];
+  for (uint32_t i = 0; i < geo.dims; i++)
+    acc = M::add(acc, gap(q.lo[i], q.hi[i], get_double(lo + 8 * i),
+                          get_double(hi + 8 * i)));
+  return acc;
 }
 
 struct Cursor {
@@ -891,7 +975,7 @@ struct Cursor {
   IndexScanDesc::ReadViewRef read_view = nullptr;
   bool locking = false;
   uint32_t fn = kFnL2;
-  Box query;
+  Query query;
 
   // Results of the current batch, in order; pos is the current one.
   std::vector<Hit> hits;
@@ -926,29 +1010,44 @@ bool entry_visible(const Cursor &c, TrxRef ins_trx, TrxRef del_trx) {
 
 // Collects the next c.batch results after c.last by best-first search: nodes
 // and entries are taken in distance order from one queue, so each entry is
-// returned once nothing still queued can be closer. The search restarts from
-// the root for every batch and holds no page latch between batches.
-bool refill(Cursor &c, char *err, uint32_t err_len) {
+// returned once nothing still queued can be closer. Entries and nodes farther
+// than the c.batch-th closest entry found so far cannot be in the batch and are
+// not queued. The search restarts from the root for every batch and holds no
+// page latch between batches.
+template <typename M>
+bool refill_metric(Cursor &c, char *err, uint32_t err_len) {
   const Geometry &geo = c.rt->geo;
+  const Query &q = c.query;
   std::shared_lock<std::shared_mutex> lock(c.rt->mutex);
 
   struct Item {
     double dist;
     bool leaf;
     Page::Ref page;  // node to read, when !leaf
-    size_t hit;      // index into pool, when leaf
+    size_t hit;      // offset of the entry's copy in pool, when leaf
   };
-  std::vector<Hit> pool;
+  // Copies of the queued leaf entries, one after the other.
+  Bytes pool;
   // True when a comes after b; nodes come before entries at equal distance,
   // so every entry at that distance is queued before any is returned.
   auto later = [&](const Item &a, const Item &b) {
     if (a.dist != b.dist) return a.dist > b.dist;
     if (a.leaf != b.leaf) return a.leaf;
     if (!a.leaf) return a.page > b.page;
-    return compare_hits(geo, pool[a.hit], pool[b.hit]) > 0;
+    return compare_hits(geo, a.dist, pool.data() + a.hit, b.dist,
+                        pool.data() + b.hit) > 0;
   };
   std::vector<Item> queue;
   queue.push_back(Item{0.0, false, c.rt->root_page, 0});
+
+  // Distances of the c.batch closest entries queued so far, as a max-heap.
+  std::vector<double> closest;
+  closest.reserve(c.batch);
+  auto bound = [&]() {
+    return closest.size() < c.batch ? std::numeric_limits<double>::infinity()
+                                    : closest.front();
+  };
+  bool pruned = false;
 
   c.batch_start += c.hits.size();
   c.hits.clear();
@@ -959,41 +1058,79 @@ bool refill(Cursor &c, char *err, uint32_t err_len) {
     queue.pop_back();
 
     if (item.leaf) {
-      c.hits.push_back(std::move(pool[item.hit]));
+      const unsigned char *e = pool.data() + item.hit;
+      c.hits.push_back(Hit{item.dist, Bytes(e, e + geo.leaf_slot)});
       continue;
     }
 
-    Node node;
-    if (read_node(*c.rt, item.page, node, err, err_len)) return true;
-    for (uint32_t i = 0; i < node.count; i++) {
+    MtrCtx mtr_ctx;
+    const MtrCtx::Ref mtr = mtr_ctx.start();
+    Page page;
+    if (page.load(c.rt->space, item.page, Page::Latch::SHARED, mtr) !=
+        Error::SUCCESS)
+      return fail_storage(err, err_len, "load rtree node");
+    NodeView node;
+    bool failed = view_node(page, geo, node, err, err_len);
+    for (uint32_t i = 0; !failed && i < node.count; i++) {
       const unsigned char *s = node.slot(i);
       Item next{0.0, node.is_leaf(), Page::INVALID_REF, 0};
       if (node.is_leaf()) {
+        if (!leaf_distance<M>(geo, q, s, &next.dist)) {
+          failed = fail(err, err_len, "invalid cube value on page %u",
+                        node.ref);
+          break;
+        }
+        if (next.dist > bound()) {
+          pruned = true;
+          continue;
+        }
         if (!entry_visible(c, leaf_ins_trx(s), leaf_del_trx(s))) continue;
-        Box b;
-        if (!leaf_entry_box(geo, s, b))
-          return fail(err, err_len, "invalid cube value on page %u", node.ref);
-        next.dist = distance(c.query, b, c.fn);
-        Hit hit{next.dist, Bytes(s, s + node.slot_size)};
         // Returned by an earlier batch.
-        if (c.has_last && compare_hits(geo, hit, c.last) <= 0) continue;
+        if (c.has_last &&
+            compare_hits(geo, next.dist, s, c.last.dist, c.last.entry.data()) <=
+                0)
+          continue;
         next.hit = pool.size();
-        pool.push_back(std::move(hit));
+        pool.insert(pool.end(), s, s + geo.leaf_slot);
+        closest.push_back(next.dist);
+        std::push_heap(closest.begin(), closest.end());
+        if (closest.size() > c.batch) {
+          std::pop_heap(closest.begin(), closest.end());
+          closest.pop_back();
+        }
       } else {
-        next.dist = distance(c.query, node_entry_box(geo, s), c.fn);
+        next.dist = node_distance<M>(geo, q, s);
+        if (next.dist > bound()) {
+          pruned = true;
+          continue;
+        }
         next.page = node_entry_child(s);
       }
       queue.push_back(next);
       std::push_heap(queue.begin(), queue.end(), later);
     }
+    mtr_ctx.commit();
+    if (failed) return true;
   }
 
-  c.exhausted = queue.empty();
+  // A full batch may leave nothing queued when entries past it were pruned.
+  c.exhausted = queue.empty() && !pruned;
   if (!c.hits.empty()) {
     c.has_last = true;
     c.last = c.hits.back();
   }
   return false;
+}
+
+bool refill(Cursor &c, char *err, uint32_t err_len) {
+  switch (c.fn) {
+    case kFnL1:
+      return refill_metric<MetricL1>(c, err, err_len);
+    case kFnLinf:
+      return refill_metric<MetricLinf>(c, err, err_len);
+    default:
+      return refill_metric<MetricL2>(c, err, err_len);
+  }
 }
 
 }  // namespace
@@ -1223,10 +1360,23 @@ bool begin(StorageCtx *ctx, const Index &index, MtrCtx::Ref /*mctx*/,
   std::unique_ptr<Cursor> c(new (std::nothrow) Cursor(ctx->user(), index));
   if (c == nullptr) return fail(err, err_len, "out of memory");
   const int query_dims = cube_slots(key[0].length);
+  Box query;
   if (query_dims < 0 ||
       !decode_cube(key[0].data, key[0].length,
-                   static_cast<uint32_t>(query_dims), c->query))
+                   static_cast<uint32_t>(query_dims), query))
     return fail(err, err_len, "invalid cube in the scan key");
+  const uint32_t dims = c->rt->geo.dims;
+  switch (fn) {
+    case kFnL1:
+      make_query<MetricL1>(query, dims, c->query);
+      break;
+    case kFnLinf:
+      make_query<MetricLinf>(query, dims, c->query);
+      break;
+    default:
+      make_query<MetricL2>(query, dims, c->query);
+      break;
+  }
   c->fn = fn;
   c->read_view = scan_desc.read_view();
   c->locking = scan_desc.needs_trx_ref();
