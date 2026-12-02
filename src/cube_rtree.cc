@@ -516,15 +516,25 @@ double box_size(const double *lo, const double *hi, uint32_t dims,
   return size;
 }
 
-// Size of the intersection of boxes a and b.
-double overlap_size(const double *a_lo, const double *a_hi, const double *b_lo,
-                    const double *b_hi, uint32_t dims, Measure measure,
-                    double *lo, double *hi) {
+// Size of the intersection of boxes a and b, or -1 if it is empty: stops at
+// the first dimension where the boxes do not meet.
+double intersection_size(const double *a_lo, const double *a_hi,
+                         const double *b_lo, const double *b_hi, uint32_t dims,
+                         Measure measure) {
+  double size = measure == Measure::VOLUME ? 1.0 : 0.0;
   for (uint32_t i = 0; i < dims; i++) {
-    lo[i] = std::max(a_lo[i], b_lo[i]);
-    hi[i] = std::min(a_hi[i], b_hi[i]);
+    const double e = std::min(a_hi[i], b_hi[i]) - std::max(a_lo[i], b_lo[i]);
+    if (e < 0.0) return -1.0;
+    size = measure == Measure::VOLUME ? size * e : size + e;
   }
-  return box_size(lo, hi, dims, measure);
+  return size;
+}
+
+// Size of the intersection of boxes a and b; 0 if it is empty.
+double overlap_size(const double *a_lo, const double *a_hi, const double *b_lo,
+                    const double *b_hi, uint32_t dims, Measure measure) {
+  const double size = intersection_size(a_lo, a_hi, b_lo, b_hi, dims, measure);
+  return size < 0.0 ? 0.0 : size;
 }
 
 // The boxes of a node's entries, one after the other: entry i spans
@@ -577,8 +587,6 @@ bool choose_subtree_by(const BoxArray &kids, uint8_t level, const Box &box,
 
   // Above the leaves: of the first candidates, the one whose overlap with all
   // other children grows least; then least growth, smaller size, position.
-  std::vector<double> o_lo(d);
-  std::vector<double> o_hi(d);
   const uint32_t candidates = std::min(n, kOverlapCandidates);
   uint32_t best = order[0];
   double best_overlap = std::numeric_limits<double>::infinity();
@@ -594,10 +602,15 @@ bool choose_subtree_by(const BoxArray &kids, uint8_t level, const Box &box,
     double after = 0.0;
     for (uint32_t o = 0; o < n; o++) {
       if (o == c) continue;
+      // A child the enlarged box does not meet does not meet the candidate
+      // either: it adds 0 to both sums.
+      const double grown = intersection_size(lo.data(), hi.data(),
+                                             kids.lo_of(o), kids.hi_of(o), d,
+                                             measure);
+      if (grown < 0.0) continue;
+      after += grown;
       before += overlap_size(c_lo, c_hi, kids.lo_of(o), kids.hi_of(o), d,
-                             measure, o_lo.data(), o_hi.data());
-      after += overlap_size(lo.data(), hi.data(), kids.lo_of(o), kids.hi_of(o),
-                            d, measure, o_lo.data(), o_hi.data());
+                             measure);
     }
     const double overlap = after - before;
     if (!std::isfinite(overlap)) return false;
@@ -701,15 +714,12 @@ bool best_distribution(const SplitOrder &s, uint32_t m, Measure measure,
                        double *best_size) {
   const uint32_t d = s.pre.dims;
   const uint32_t n = s.pre.count;
-  std::vector<double> lo(d);
-  std::vector<double> hi(d);
   for (uint32_t k = m; k <= n - m; k++) {
     const double *a_lo = s.pre.lo_of(k - 1);
     const double *a_hi = s.pre.hi_of(k - 1);
     const double *b_lo = s.suf.lo_of(k);
     const double *b_hi = s.suf.hi_of(k);
-    const double overlap =
-        overlap_size(a_lo, a_hi, b_lo, b_hi, d, measure, lo.data(), hi.data());
+    const double overlap = overlap_size(a_lo, a_hi, b_lo, b_hi, d, measure);
     const double size =
         box_size(a_lo, a_hi, d, measure) + box_size(b_lo, b_hi, d, measure);
     if (!std::isfinite(overlap) || !std::isfinite(size)) return false;
