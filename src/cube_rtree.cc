@@ -499,10 +499,11 @@ bool same_row_entry(const Geometry &geo, const unsigned char *slot,
 
 // How the R*-tree choices measure a box. VOLUME, the R*-tree's measure, is
 // the product of the extents; it is 0 for points and can overflow or lose
-// precision in many dimensions. A choice that meets a volume that is not
-// finite is made again with MARGIN, the sum of the extents. Either way an
-// empty box (an extent below 0, as for the intersection of disjoint boxes)
-// measures 0.
+// precision in many dimensions, and it is 0 for every box when one dimension
+// is the same in every entry. A choice that meets a volume that is not finite,
+// or volumes that are all 0, is made again with MARGIN, the sum of the
+// extents. Either way an empty box (an extent below 0, as for the
+// intersection of disjoint boxes) measures 0.
 enum class Measure { VOLUME, MARGIN };
 
 double box_size(const double *lo, const double *hi, uint32_t dims,
@@ -552,7 +553,8 @@ struct BoxArray {
 // The children the R*-tree compares by overlap, at the level above the leaves.
 constexpr uint32_t kOverlapCandidates = 32;
 
-// choose_subtree() with one measure. Returns false if a size is not finite.
+// choose_subtree() with one measure. Returns false if a size is not finite, or
+// if every size and growth is 0.
 bool choose_subtree_by(const BoxArray &kids, uint8_t level, const Box &box,
                        Measure measure, uint32_t *pick) {
   const uint32_t d = kids.dims;
@@ -561,6 +563,7 @@ bool choose_subtree_by(const BoxArray &kids, uint8_t level, const Box &box,
   std::vector<double> grow(n);
   std::vector<double> lo(d);
   std::vector<double> hi(d);
+  bool any_nonzero = false;
   for (uint32_t c = 0; c < n; c++) {
     const double *c_lo = kids.lo_of(c);
     const double *c_hi = kids.hi_of(c);
@@ -571,7 +574,10 @@ bool choose_subtree_by(const BoxArray &kids, uint8_t level, const Box &box,
     size[c] = box_size(c_lo, c_hi, d, measure);
     grow[c] = box_size(lo.data(), hi.data(), d, measure) - size[c];
     if (!std::isfinite(size[c]) || !std::isfinite(grow[c])) return false;
+    if (size[c] != 0.0 || grow[c] != 0.0) any_nonzero = true;
   }
+  // A measure that is 0 for every child cannot tell them apart.
+  if (!any_nonzero) return false;
 
   // Children by least growth, then smaller size, then position.
   std::vector<uint32_t> order(n);
@@ -744,9 +750,10 @@ struct SplitPlan {
 // and the one that overflowed it. The axis is the one whose orderings (by
 // lower, then upper bound, and by upper, then lower bound) give the least sum
 // of margins over all distributions; on it, the distribution whose two groups
-// overlap least, then have the least total size. Each group gets at least
-// kMinFill of the capacity. Ties go to the earlier axis, the ordering by lower
-// bound, and the smaller first group.
+// overlap least, then have the least total size, by volume, or by margin when
+// a volume is not finite or the best distribution of both orderings has
+// volume 0. Each group gets at least kMinFill of the capacity. Ties go to the
+// earlier axis, the ordering by lower bound, and the smaller first group.
 SplitPlan rstar_split(const std::vector<Box> &boxes, uint32_t capacity) {
   BoxArray all;
   all.dims = boxes.front().dims();
@@ -802,6 +809,11 @@ SplitPlan rstar_split(const std::vector<Box> &boxes, uint32_t capacity) {
     double size[2];
     if (!best_distribution(best[0], m, measure, &k[0], &overlap[0], &size[0]) ||
         !best_distribution(best[1], m, measure, &k[1], &overlap[1], &size[1]))
+      continue;
+    // Overlap and size 0 for the best of both orderings: volume does not tell
+    // the distributions apart.
+    if (measure == Measure::VOLUME && overlap[0] == 0.0 &&
+        overlap[1] == 0.0 && size[0] == 0.0 && size[1] == 0.0)
       continue;
     const int pick =
         overlap[1] < overlap[0] || (overlap[1] == overlap[0] && size[1] < size[0])
